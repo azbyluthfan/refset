@@ -386,7 +386,7 @@ func TestCloseReleasesWaiters(t *testing.T) {
 func TestReloadWhenChangesCompacted(t *testing.T) {
 	src := newSrc()
 	src.Upsert("a", 1)
-	d := open(t, src, quiet(refset.Options{}))
+	d := open(t, src, quiet(refset.Options{WaitBound: 5 * time.Second}))
 	src.SetDropNotifications(true)
 	src.Upsert("b", 2)
 	src.Delete("a")
@@ -429,10 +429,12 @@ func TestPollErrorsAndRecovery(t *testing.T) {
 		t.Fatalf("Get = %d, stats %+v", got, d.Stats())
 	}
 	src.SetChangesError(nil)
-	time.Sleep(60 * time.Millisecond) // past the kick backoff
-	if got, _, err := d.GetAtLeast(context.Background(), "a", v); err != nil || got != 2 {
-		t.Fatalf("after recovery: %d %v", got, err)
-	}
+	// The first call wanted the short WaitBound to time out; retry this one
+	// until it catches up, so a slow runner doesn't fail it.
+	eventually(t, "recovery", func() bool {
+		got, _, err := d.GetAtLeast(context.Background(), "a", v)
+		return err == nil && got == 2
+	})
 }
 
 // A source that breaks the contract is treated as a failed poll, not applied.
