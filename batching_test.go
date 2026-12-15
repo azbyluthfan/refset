@@ -72,7 +72,9 @@ func TestStatsCountCopies(t *testing.T) {
 	for i := range 10_000 {
 		src.Upsert(string(rune('a'+i%26))+string(rune(i)), i)
 	}
-	d := open(t, src, quiet(refset.Options{}))
+	// A long WaitBound: the default 50ms is too short for a race-detector
+	// run on a busy CI runner, and the test is about the counters.
+	d := open(t, src, quiet(refset.Options{WaitBound: 5 * time.Second}))
 	st := d.Stats()
 	if st.Shards != 256 || st.Applies != 0 {
 		t.Fatalf("after Open: %+v", st)
