@@ -5,7 +5,7 @@ export GOWORK := off
 GO ?= go
 PKGS := ./...
 
-.PHONY: all ci test race cover bench vet fmt fmt-check lint check-deps vulncheck fuzz soak perfreport bench-compare examples pg-up pg-down demo demo-lru
+.PHONY: all ci test race cover bench vet fmt fmt-check lint check-deps vulncheck fuzz soak perfreport bench-compare examples pg-up pg-down pgreport demo demo-lru
 
 all: ci
 
@@ -103,6 +103,17 @@ pg-down:
 ## examples: vet and test the examples module against Postgres (starts it)
 examples: pg-up
 	cd examples && $(GO) vet ./... && REFSET_PG_URL='$(PG_URL)' $(GO) test -race ./...
+
+PGREPORT_IMAGE ?= postgres:17-alpine
+PGREPORT_FLAGS ?=
+
+## pgreport: refset against a real Postgres in a dedicated container: load, reload and replica costs, as Markdown
+pgreport:
+	@docker rm -f refset-pgreport >/dev/null 2>&1 || true
+	docker run -d --name refset-pgreport -p 55433:5432 -e POSTGRES_USER=refset -e POSTGRES_PASSWORD=refset \
+		-e POSTGRES_DB=refset $(PGREPORT_IMAGE) -c max_connections=300 >/dev/null
+	@until docker exec refset-pgreport pg_isready -U refset -h 127.0.0.1 >/dev/null 2>&1; do sleep 1; done
+	@cd examples && $(GO) run ./pgreport $(PGREPORT_FLAGS); status=$$?; docker rm -f refset-pgreport >/dev/null; exit $$status
 
 ## demo: the plan-upgrade story over real HTTP and Postgres, one command
 demo: pg-up
