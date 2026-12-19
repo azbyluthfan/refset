@@ -16,103 +16,226 @@ import (
 	"github.com/azbyluthfan/refset/examples/pgsource"
 )
 
-// loadSection times a full load at each size: the query alone, Open through
+// loadResult is what loading one table took.
+type loadResult struct {
+	tableSize, fileSize                    int64
+	query, viaPg, viaReload, save, viaFile time.Duration
+	heldPerRow                             float64 // Go heap the pgsource dataset holds, per row
+}
+
+// measureLoad times a full load of table: the query alone, Open through
 // pgsource and through a ReloadSource, and Save and Open through a
-// SnapshotFile.
+// SnapshotFile. Each is the median of c.runs.
+func measureLoad[V any](ctx context.Context, c config, pg *postgres, pool *pgxpool.Pool, dir string, kind rowKind[V], table string, n int) (loadResult, error) {
+	var r loadResult
+	var err error
+	if err = fill(ctx, pg.admin, kind, table, n); err != nil {
+		return r, err
+	}
+	if r.tableSize, err = pg.tableSize(ctx, table); err != nil {
+		return r, err
+	}
+	src, err := pgsource.NewSource(pool, nil, pgTable(kind, table))
+	if err != nil {
+		return r, err
+	}
+	opts := refset.Options{PollInterval: time.Hour}
+	var query, viaPg, viaReload, save, viaFile []time.Duration
+	path := filepath.Join(dir, table+".snap")
+	for range c.runs {
+		runtime.GC()
+		t := time.Now()
+		if err := queryOnly(ctx, pool, kind, table); err != nil {
+			return r, err
+		}
+		query = append(query, time.Since(t))
+
+		before := heapInUse()
+		d, took, err := timedOpen(ctx, src, opts)
+		if err != nil {
+			return r, err
+		}
+		viaPg = append(viaPg, took)
+		r.heldPerRow = float64(heapInUse()-before) / float64(n)
+
+		t = time.Now()
+		f := &refset.SnapshotFile[int64, V]{Source: src, Path: path}
+		if err := f.Save(d.Snapshot()); err != nil {
+			return r, err
+		}
+		save = append(save, time.Since(t))
+		_ = d.Close()
+		if st, err := os.Stat(path); err == nil {
+			r.fileSize = st.Size()
+		}
+
+		d, took, err = timedOpen(ctx, refset.Source[int64, V](f), opts)
+		if err != nil {
+			return r, err
+		}
+		viaFile = append(viaFile, took)
+		if d.Stats().Reloads != 0 {
+			return r, fmt.Errorf("the snapshot file wasn't used")
+		}
+		_ = d.Close()
+
+		d, took, err = timedOpen(ctx, reloadSource(pool, kind, table), opts)
+		if err != nil {
+			return r, err
+		}
+		viaReload = append(viaReload, took)
+		_ = d.Close()
+	}
+	r.query, r.viaPg, r.viaReload, r.save, r.viaFile = median(query), median(viaPg), median(viaReload), median(save), median(viaFile)
+	return r, nil
+}
+
+const loadColumns = "| Rows | Table on disk | Query only | `Open`, pgsource | `Open`, ReloadSource | SnapshotFile `Save` | `Open` from SnapshotFile | File size |"
+
+func (r loadResult) cells(n int) string {
+	return fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s | %s |", count(n), mb(r.tableSize),
+		dur(r.query), dur(r.viaPg), dur(r.viaReload), dur(r.save), dur(r.viaFile), mb(r.fileSize))
+}
+
+func loadSetup(ctx context.Context, c config) (*pgxpool.Pool, string, func(), error) {
+	pool, err := newPool(ctx, c.url, "pgreport-load", 4)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	dir, err := os.MkdirTemp("", "pgreport")
+	if err != nil {
+		pool.Close()
+		return nil, "", nil, err
+	}
+	return pool, dir, func() { pool.Close(); _ = os.RemoveAll(dir) }, nil
+}
+
+// loadSection measures loads of the wide row at each size.
 func loadSection(ctx context.Context, c config, pg *postgres) error {
 	fmt.Println()
 	fmt.Println("## Loading a dataset")
 	fmt.Println()
-	fmt.Printf("Median of %d runs. \"Query only\" reads and scans every row in one REPEATABLE READ transaction and keeps nothing: the source's share of a load. `Open` adds building the dataset. The SnapshotFile is saved from the pgsource dataset and opened over it, which also checks with Postgres that it can catch up.\n\n", c.runs)
-	fmt.Println("| Rows | Table on disk | Query only | `Open`, pgsource | `Open`, ReloadSource | SnapshotFile `Save` | `Open` from SnapshotFile | File size |")
+	fmt.Printf("Rows of %s. Median of %d runs. \"Query only\" reads and scans every row in one REPEATABLE READ transaction and keeps nothing: the source's share of a load. `Open` adds building the dataset; pgsource and the ReloadSource scan rows with the same function. The SnapshotFile is saved from the pgsource dataset and opened over it, which also checks with Postgres that it can catch up.\n\n", "`"+wideRows.label+"`", c.runs)
+	fmt.Println(loadColumns)
 	fmt.Println("|---|---|---|---|---|---|---|---|")
-	pool, err := newPool(ctx, c.url, "pgreport-load", 4)
+	pool, dir, done, err := loadSetup(ctx, c)
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
-	dir, err := os.MkdirTemp("", "pgreport")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-
+	defer done()
 	for _, n := range c.sizes {
-		table := fmt.Sprintf("pgreport_%d", n)
-		if err := fill(ctx, pg.admin, table, n); err != nil {
-			return err
-		}
-		size, err := pg.tableSize(ctx, table)
+		r, err := measureLoad(ctx, c, pg, pool, dir, wideRows, fmt.Sprintf("pgreport_%d", n), n)
 		if err != nil {
 			return err
 		}
-		src, err := pgsource.NewSource(pool, nil, pgTable(table))
-		if err != nil {
-			return err
-		}
-		opts := refset.Options{PollInterval: time.Hour}
-		var query, viaPg, viaReload, save, viaFile []time.Duration
-		var fileSize int64
-		path := filepath.Join(dir, table+".snap")
-		for range c.runs {
-			runtime.GC()
-			t := time.Now()
-			if err := queryOnly(ctx, pool, table); err != nil {
-				return err
-			}
-			query = append(query, time.Since(t))
-
-			d, took, err := timedOpen(ctx, src, opts)
-			if err != nil {
-				return err
-			}
-			viaPg = append(viaPg, took)
-
-			t = time.Now()
-			f := &refset.SnapshotFile[int64, Item]{Source: src, Path: path}
-			if err := f.Save(d.Snapshot()); err != nil {
-				return err
-			}
-			save = append(save, time.Since(t))
-			_ = d.Close()
-			if st, err := os.Stat(path); err == nil {
-				fileSize = st.Size()
-			}
-
-			d, took, err = timedOpen(ctx, refset.Source[int64, Item](f), opts)
-			if err != nil {
-				return err
-			}
-			viaFile = append(viaFile, took)
-			if d.Stats().Reloads != 0 {
-				return fmt.Errorf("the snapshot file wasn't used")
-			}
-			_ = d.Close()
-
-			d, took, err = timedOpen(ctx, refset.Source[int64, Item](reloadSource(pool, table)), opts)
-			if err != nil {
-				return err
-			}
-			viaReload = append(viaReload, took)
-			_ = d.Close()
-		}
-		fmt.Printf("| %s | %s | %s | %s | %s | %s | %s | %s |\n", count(n), mb(size),
-			dur(median(query)), dur(median(viaPg)), dur(median(viaReload)), dur(median(save)), dur(median(viaFile)), mb(fileSize))
+		fmt.Println(r.cells(n))
 	}
 	return nil
 }
 
-func queryOnly(ctx context.Context, pool *pgxpool.Pool, table string) error {
+// largeSection measures loads and full reloads of the narrow row, up to
+// sizes the wide row would need too much memory for on a small machine.
+func largeSection(ctx context.Context, c config, pg *postgres) error {
+	fmt.Println()
+	fmt.Println("## Large datasets")
+	fmt.Println()
+	fmt.Printf("Rows of %s, measured as in \"Loading a dataset\". Full reloads: a one-row change through a ReloadSource, and a reload marker through pgsource, each followed by `GetAtLeast` for its version; median of %d. Memory is the Go heap the pgsource dataset holds, per row.\n\n", "`"+narrowRows.label+"`", c.runs)
+	fmt.Println(loadColumns + " Full reload, ReloadSource | Full reload, pgsource | Memory per row |")
+	fmt.Println("|---|---|---|---|---|---|---|---|---|---|---|")
+	pool, dir, done, err := loadSetup(ctx, c)
+	if err != nil {
+		return err
+	}
+	defer done()
+	for _, n := range c.largeSizes {
+		table := fmt.Sprintf("pgreport_narrow_%d", n)
+		r, err := measureLoad(ctx, c, pg, pool, dir, narrowRows, table, n)
+		if err != nil {
+			return err
+		}
+		viaReload, viaMarker, err := measureFullReloads(ctx, c, pg, pool, narrowRows, table, n)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s %s | %s | %.0f B |\n", r.cells(n), dur(viaReload), dur(viaMarker), r.heldPerRow)
+	}
+	return nil
+}
+
+// measureFullReloads times a full reload through a ReloadSource and through
+// pgsource's reload marker, each from commit to GetAtLeast returning.
+func measureFullReloads[V any](ctx context.Context, c config, pg *postgres, pool *pgxpool.Pool, kind rowKind[V], table string, n int) (time.Duration, time.Duration, error) {
+	quiet := refset.Options{PollInterval: time.Hour, WaitBound: 5 * time.Minute}
+	src, err := pgsource.NewSource(pool, nil, pgTable(kind, table))
+	if err != nil {
+		return 0, 0, err
+	}
+	var viaReload, viaMarker []time.Duration
+	d, err := refset.Open(ctx, reloadSource(pool, kind, table), quiet)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range c.runs {
+		id := int64(1 + i*(n/c.runs))
+		v, err := changeApp(ctx, pg.admin, table, id)
+		if err != nil {
+			return 0, 0, err
+		}
+		runtime.GC()
+		t := time.Now()
+		if _, _, err := d.GetAtLeast(ctx, id, v); err != nil {
+			return 0, 0, err
+		}
+		viaReload = append(viaReload, time.Since(t))
+	}
+	_ = d.Close()
+	d, err = refset.Open(ctx, src, quiet)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = d.Close() }()
+	for range c.runs {
+		vs, err := pgsource.Write(ctx, pg.admin, func(tx *pgsource.Tx) error { return tx.LogReloadAll(table) }, table)
+		if err != nil {
+			return 0, 0, err
+		}
+		runtime.GC()
+		t := time.Now()
+		if _, _, err := d.GetAtLeast(ctx, 1, vs.Get(table)); err != nil {
+			return 0, 0, err
+		}
+		viaMarker = append(viaMarker, time.Since(t))
+	}
+	return median(viaReload), median(viaMarker), nil
+}
+
+func heapInUse() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func queryOnly[V any](ctx context.Context, pool *pgxpool.Pool, kind rowKind[V], table string) error {
 	tx, err := pool.BeginTx(ctx, readOnlyRR)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	_, err = scanAll(ctx, tx, table)
-	return err
+	rows, err := tx.Query(ctx, `SELECT `+kind.columns+` FROM `+table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if _, err := kind.scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
-func timedOpen(ctx context.Context, src refset.Source[int64, Item], opts refset.Options) (*refset.Dataset[int64, Item], time.Duration, error) {
+func timedOpen[V any](ctx context.Context, src refset.Source[int64, V], opts refset.Options) (*refset.Dataset[int64, V], time.Duration, error) {
 	runtime.GC()
 	t := time.Now()
 	d, err := refset.Open(ctx, src, opts)
@@ -138,14 +261,14 @@ func reloadSection(ctx context.Context, c config, pg *postgres) error {
 
 	for _, n := range c.sizes {
 		table := fmt.Sprintf("pgreport_%d", n)
-		if err := fill(ctx, pg.admin, table, n); err != nil {
+		if err := fill(ctx, pg.admin, wideRows, table, n); err != nil {
 			return err
 		}
-		notified, err := pgsource.NewSource(pool, listener, pgTable(table))
+		notified, err := pgsource.NewSource(pool, listener, pgTable(wideRows, table))
 		if err != nil {
 			return err
 		}
-		polled, err := pgsource.NewSource(pool, nil, pgTable(table))
+		polled, err := pgsource.NewSource(pool, nil, pgTable(wideRows, table))
 		if err != nil {
 			return err
 		}
@@ -158,7 +281,7 @@ func reloadSection(ctx context.Context, c config, pg *postgres) error {
 		if err != nil {
 			return err
 		}
-		dReload, err := refset.Open(ctx, refset.Source[int64, Item](reloadSource(pool, table)), quiet)
+		dReload, err := refset.Open(ctx, reloadSource(pool, wideRows, table), quiet)
 		if err != nil {
 			return err
 		}
@@ -249,7 +372,7 @@ const replicaApp = "pgreport-replica"
 // them.
 func replicaSection(ctx context.Context, c config, pg *postgres) error {
 	table := "pgreport_replicas"
-	if err := fill(ctx, pg.admin, table, c.replicaRows); err != nil {
+	if err := fill(ctx, pg.admin, wideRows, table, c.replicaRows); err != nil {
 		return err
 	}
 	fmt.Println()
@@ -337,7 +460,7 @@ func startReplicas(ctx context.Context, url, table string, n int) ([]*replica, t
 			}
 			r := &replica{pool: pool, listener: pgsource.NewListener(pool, nil)}
 			reps[i] = r
-			src, err := pgsource.NewSource(pool, r.listener, pgTable(table))
+			src, err := pgsource.NewSource(pool, r.listener, pgTable(wideRows, table))
 			if err != nil {
 				errs[i] = err
 				return

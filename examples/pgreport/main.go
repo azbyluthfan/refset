@@ -34,6 +34,7 @@ type config struct {
 	url         string
 	container   string
 	sizes       []int
+	largeSizes  []int
 	replicas    []int
 	replicaRows int
 	sections    map[string]bool
@@ -44,13 +45,14 @@ type config struct {
 
 func main() {
 	var c config
-	var sizes, replicas, sections string
+	var sizes, large, replicas, sections string
 	flag.StringVar(&c.url, "url", envOr("REFSET_PGREPORT_URL", "postgres://refset:refset@localhost:55433/refset?sslmode=disable"), "Postgres URL")
 	flag.StringVar(&c.container, "container", "refset-pgreport", "Docker container running Postgres, for its CPU use (empty: not measured)")
 	flag.StringVar(&sizes, "sizes", "100000,1000000", "row counts for the load and reload sections")
+	flag.StringVar(&large, "large-sizes", "1000000,10000000", "row counts for the large-datasets section (narrow rows)")
 	flag.StringVar(&replicas, "replicas", "1,10,50", "replica counts for the replicas section")
 	flag.IntVar(&c.replicaRows, "replica-rows", 100_000, "rows in the dataset the replicas follow")
-	flag.StringVar(&sections, "sections", "load,reload,replicas", "sections to run")
+	flag.StringVar(&sections, "sections", "load,reload,replicas,large", "sections to run: load, reload, replicas, large")
 	flag.IntVar(&c.runs, "runs", 3, "repetitions of each load measurement (the median is reported)")
 	flag.IntVar(&c.changes, "changes", 20, "changes per propagation measurement")
 	flag.DurationVar(&c.idle, "idle", 30*time.Second, "how long to watch idle replicas")
@@ -58,6 +60,9 @@ func main() {
 
 	var err error
 	if c.sizes, err = ints(sizes); err != nil {
+		log.Fatal(err)
+	}
+	if c.largeSizes, err = ints(large); err != nil {
 		log.Fatal(err)
 	}
 	if c.replicas, err = ints(replicas); err != nil {
@@ -96,6 +101,11 @@ func run(ctx context.Context, c config) error {
 	if c.sections["replicas"] {
 		if err := replicaSection(ctx, c, pg); err != nil {
 			return fmt.Errorf("replicas: %w", err)
+		}
+	}
+	if c.sections["large"] {
+		if err := largeSection(ctx, c, pg); err != nil {
+			return fmt.Errorf("large: %w", err)
 		}
 	}
 	return nil

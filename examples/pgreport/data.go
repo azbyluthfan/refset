@@ -16,39 +16,73 @@ import (
 	"github.com/azbyluthfan/refset/examples/pgsource"
 )
 
+// rowKind describes a row shape: its table, the columns read and how a row
+// is scanned. pgsource and the ReloadSource scan with the same function, so
+// they differ only in what refset does with the rows.
+type rowKind[V any] struct {
+	label   string
+	create  string // column definitions
+	values  string // the SELECT list over generate_series' g, for filling
+	columns string
+	scan    pgx.RowToFunc[V]
+	key     func(V) int64
+}
+
 // Item is a typical reference row: a key, two short strings, a number and a
 // timestamp.
 type Item struct {
-	ID        int64     `db:"id"`
-	Name      string    `db:"name"`
-	Plan      string    `db:"plan"`
-	Quota     int32     `db:"quota"`
-	UpdatedAt time.Time `db:"updated_at"`
+	ID        int64
+	Name      string
+	Plan      string
+	Quota     int32
+	UpdatedAt time.Time
 }
 
-func itemKey(i Item) int64 { return i.ID }
+var wideRows = rowKind[Item]{
+	label:   "id, name, plan, quota, updated_at",
+	create:  `id bigint PRIMARY KEY, name text NOT NULL, plan text NOT NULL, quota int NOT NULL, updated_at timestamptz NOT NULL`,
+	values:  `g, 'user-' || g, (ARRAY['free','pro','team','enterprise'])[1 + g % 4], (g % 1000)::int, now()`,
+	columns: `id, name, plan, quota, updated_at`,
+	scan: func(r pgx.CollectableRow) (Item, error) {
+		var i Item
+		err := r.Scan(&i.ID, &i.Name, &i.Plan, &i.Quota, &i.UpdatedAt)
+		return i, err
+	},
+	key: func(i Item) int64 { return i.ID },
+}
 
-const columns = `id, name, plan, quota, updated_at`
+// Narrow is a minimal reference row, such as a user's tier and quota.
+type Narrow struct {
+	ID    int64
+	Tier  int16
+	Quota int32
+}
+
+var narrowRows = rowKind[Narrow]{
+	label:   "id, tier, quota",
+	create:  `id bigint PRIMARY KEY, tier smallint NOT NULL, quota int NOT NULL`,
+	values:  `g, (g % 4)::smallint, (g % 1000)::int`,
+	columns: `id, tier, quota`,
+	scan: func(r pgx.CollectableRow) (Narrow, error) {
+		var n Narrow
+		err := r.Scan(&n.ID, &n.Tier, &n.Quota)
+		return n, err
+	},
+	key: func(n Narrow) int64 { return n.ID },
+}
 
 var readOnlyRR = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
 
-// fill (re)creates table with n rows and an application version row for the
-// ReloadSource, and gives pgsource's dataset a version.
-func fill(ctx context.Context, admin *pgxpool.Pool, table string, n int) error {
+// fill (re)creates table with n rows of kind and an application version row
+// for the ReloadSource, and gives pgsource's dataset a version.
+func fill[V any](ctx context.Context, admin *pgxpool.Pool, kind rowKind[V], table string, n int) error {
 	if err := pgsource.Migrate(ctx, admin); err != nil {
 		return err
 	}
 	stmts := []string{
 		`DROP TABLE IF EXISTS ` + table,
-		`CREATE TABLE ` + table + ` (
-			id bigint PRIMARY KEY,
-			name text NOT NULL,
-			plan text NOT NULL,
-			quota int NOT NULL,
-			updated_at timestamptz NOT NULL)`,
-		fmt.Sprintf(`INSERT INTO %s
-			SELECT g, 'user-' || g, (ARRAY['free','pro','team','enterprise'])[1 + g %% 4], (g %% 1000)::int, now()
-			FROM generate_series(1, %d) g`, table, n),
+		`CREATE TABLE ` + table + ` (` + kind.create + `)`,
+		fmt.Sprintf(`INSERT INTO %s SELECT %s FROM generate_series(1, %d) g`, table, kind.values, n),
 		`VACUUM ANALYZE ` + table,
 		`CREATE TABLE IF NOT EXISTS pgreport_versions (name text PRIMARY KEY, version bigint NOT NULL)`,
 		`INSERT INTO pgreport_versions VALUES ('` + table + `', 1) ON CONFLICT (name) DO UPDATE SET version = 1`,
@@ -66,22 +100,23 @@ func fill(ctx context.Context, admin *pgxpool.Pool, table string, n int) error {
 }
 
 // pgTable is pgsource's description of table; the dataset has its name.
-func pgTable(table string) pgsource.Table[int64, Item] {
-	return pgsource.Table[int64, Item]{
+func pgTable[V any](kind rowKind[V], table string) pgsource.Table[int64, V] {
+	return pgsource.Table[int64, V]{
 		Dataset:     table,
-		Query:       `SELECT ` + columns + ` FROM ` + table,
-		ByKeysQuery: `SELECT ` + columns + ` FROM ` + table + ` WHERE id = ANY($1)`,
-		Key:         itemKey,
+		Query:       `SELECT ` + kind.columns + ` FROM ` + table,
+		ByKeysQuery: `SELECT ` + kind.columns + ` FROM ` + table + ` WHERE id = ANY($1)`,
+		Key:         kind.key,
+		Scan:        kind.scan,
 	}
 }
 
 // reloadSource is the dbrows pattern: the application's own query and a
 // version row it bumps in the same transaction as each change.
-func reloadSource(pool *pgxpool.Pool, table string) *refset.ReloadSource[int64, Item] {
-	return &refset.ReloadSource[int64, Item]{
+func reloadSource[V any](pool *pgxpool.Pool, kind rowKind[V], table string) refset.Source[int64, V] {
+	return &refset.ReloadSource[int64, V]{
 		Dataset: table + "_reload",
-		Load: func(ctx context.Context) (uint64, []Item, error) {
-			tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		Load: func(ctx context.Context) (uint64, []V, error) {
+			tx, err := pool.BeginTx(ctx, readOnlyRR)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -90,11 +125,11 @@ func reloadSource(pool *pgxpool.Pool, table string) *refset.ReloadSource[int64, 
 			if err != nil {
 				return 0, nil, err
 			}
-			items, err := scanAll(ctx, tx, table)
-			return v, items, err
+			rows, err := scanAll(ctx, tx, kind, table)
+			return v, rows, err
 		},
 		Version: func(ctx context.Context) (uint64, error) { return appVersion(ctx, pool, table) },
-		Key:     itemKey,
+		Key:     kind.key,
 	}
 }
 
@@ -111,27 +146,18 @@ func appVersion(ctx context.Context, q queryer, table string) (uint64, error) {
 
 // scanAll reads every row into structs, as an application's own data code
 // would.
-func scanAll(ctx context.Context, q queryer, table string) ([]Item, error) {
-	rows, err := q.Query(ctx, `SELECT `+columns+` FROM `+table)
+func scanAll[V any](ctx context.Context, q queryer, kind rowKind[V], table string) ([]V, error) {
+	rows, err := q.Query(ctx, `SELECT `+kind.columns+` FROM `+table)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Item
-	for rows.Next() {
-		var i Item
-		if err := rows.Scan(&i.ID, &i.Name, &i.Plan, &i.Quota, &i.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, i)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, kind.scan)
 }
 
 // change updates one row through pgsource.Write and returns the version.
 func change(ctx context.Context, pool *pgxpool.Pool, table string, id int64) (uint64, error) {
 	vs, err := pgsource.Write(ctx, pool, func(tx *pgsource.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET quota = quota + 1, updated_at = now() WHERE id = $1`, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET quota = quota + 1 WHERE id = $1`, id); err != nil {
 			return err
 		}
 		return tx.LogUpsert(table, strconv.FormatInt(id, 10))
@@ -144,7 +170,7 @@ func change(ctx context.Context, pool *pgxpool.Pool, table string, id int64) (ui
 func changeApp(ctx context.Context, pool *pgxpool.Pool, table string, id int64) (uint64, error) {
 	var v int64
 	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET quota = quota + 1, updated_at = now() WHERE id = $1`, id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET quota = quota + 1 WHERE id = $1`, id); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, `UPDATE pgreport_versions SET version = version + 1 WHERE name = $1 RETURNING version`, table).Scan(&v)
