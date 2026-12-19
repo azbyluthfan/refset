@@ -42,7 +42,16 @@ func main() {
 
 func run() error {
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, envOr("REFSET_PG_URL", "postgres://refset:refset@localhost:55432/refset?sslmode=disable"))
+	cfg, err := pgxpool.ParseConfig(envOr("REFSET_PG_URL", "postgres://refset:refset@localhost:55432/refset?sslmode=disable"))
+	if err != nil {
+		return err
+	}
+	// refset polls the database every second. pgxpool's default pings any
+	// connection idle for over a second before handing it out, which makes
+	// every poll two round trips. Ping only connections idle much longer: a
+	// dead connection fails the poll, the pool drops it, and refset retries.
+	cfg.ShouldPing = func(_ context.Context, p pgxpool.ShouldPingParams) bool { return p.IdleDuration > 10*time.Second }
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return err
 	}

@@ -49,6 +49,7 @@ func main() {
 	flag.StringVar(&c.url, "url", envOr("REFSET_PGREPORT_URL", "postgres://refset:refset@localhost:55433/refset?sslmode=disable"), "Postgres URL")
 	flag.StringVar(&c.container, "container", "refset-pgreport", "Docker container running Postgres, for its CPU use (empty: not measured)")
 	flag.StringVar(&sizes, "sizes", "100000,1000000", "row counts for the load and reload sections")
+	flag.BoolVar(&pgxDefaultPing, "pgx-default-ping", false, "keep pgxpool's default ShouldPing (ping connections idle over 1 s) instead of the examples' 10 s")
 	flag.StringVar(&large, "large-sizes", "1000000,10000000", "row counts for the large-datasets section (narrow rows)")
 	flag.StringVar(&replicas, "replicas", "1,10,50", "replica counts for the replicas section")
 	flag.IntVar(&c.replicaRows, "replica-rows", 100_000, "rows in the dataset the replicas follow")
@@ -125,7 +126,11 @@ func header(ctx context.Context, admin *pgxpool.Pool, c config) error {
 			fmt.Printf(", in Docker (%s)", strings.TrimSpace(string(out)))
 		}
 	}
-	fmt.Printf(". %s\n", time.Now().Format(time.DateOnly))
+	ping := "pools ping connections idle over 10 s"
+	if pgxDefaultPing {
+		ping = "pools use pgxpool's default ping (idle over 1 s)"
+	}
+	fmt.Printf(". %s. %s\n", ping, time.Now().Format(time.DateOnly))
 	return nil
 }
 
@@ -148,6 +153,9 @@ func ints(s string) ([]int, error) {
 	return out, nil
 }
 
+// pgxDefaultPing keeps pgxpool's default ShouldPing; see newPool.
+var pgxDefaultPing bool
+
 func newPool(ctx context.Context, url, app string, maxConns int32) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -155,6 +163,11 @@ func newPool(ctx context.Context, url, app string, maxConns int32) (*pgxpool.Poo
 	}
 	cfg.ConnConfig.RuntimeParams["application_name"] = app
 	cfg.MaxConns = maxConns
+	if !pgxDefaultPing {
+		// As the Postgres examples do: ping only connections idle for over
+		// 10 s, so a 1 s poll isn't preceded by a ping.
+		cfg.ShouldPing = func(_ context.Context, p pgxpool.ShouldPingParams) bool { return p.IdleDuration > 10*time.Second }
+	}
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
 

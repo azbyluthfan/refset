@@ -399,7 +399,7 @@ N replicas of a 100k-row dataset (wide rows), each with its own pool and `LISTEN
 | 50 | 100 | 982 ms | 2.66 s | 99.1 | 2% of a core | 18.5 ms | 67 ms |
 
 - **Each replica holds two connections**: one dedicated to `LISTEN` and one for its polls. 50 replicas use 100, which is PostgreSQL's default `max_connections`.
-- **Idle replicas cost about two transactions a second each.** A replica polls once a second; pgxpool also pings a connection idle for more than a second before handing it out, and a 1 s poll lands just past that, so each poll is two round trips. Either costs little: 50 idle replicas used 2% of a core.
+- **Idle replicas cost about two transactions a second each** with pgxpool's defaults. A replica polls once a second; pgxpool also pings a connection idle for more than a second before handing it out, and a 1 s poll lands just past that, so each poll is two round trips. Setting the pool's `ShouldPing` to ping only connections idle over 10 s, as the Postgres examples now do, halves it: 1.0 per replica, 50 a second for 50 replicas. In four alternating runs at 50 replicas it changed nothing else (startup 1.20–1.28 s with it, 1.23–1.48 s without). Either way the cost is small: 50 idle replicas used 2–3% of a core.
 - **A startup storm scales linearly**: 50 replicas loading 100k rows each at once took under a second and 2.7 s of Postgres CPU.
 - **Fan-out grows with the replica count**, from 3.6 to 18.5 ms at the median. Every replica here shares this process and this machine's 8 cores with each other and Postgres, so separate machines would see less.
 
