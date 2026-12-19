@@ -267,7 +267,7 @@ func (p *postgres) tableSize(ctx context.Context, table string) (int64, error) {
 
 // containerCPU reads the container's cumulative CPU time from its cgroup.
 func containerCPU(container string) (time.Duration, error) {
-	out, err := exec.Command("docker", "exec", container, "cat", "/sys/fs/cgroup/cpu.stat").Output()
+	out, err := exec.Command("docker", "exec", container, "cat", "/sys/fs/cgroup/cpu.stat").Output() //nolint:gosec // the container name is the operator's -container flag
 	if err != nil {
 		return 0, fmt.Errorf("reading %s's CPU use: %w", container, err)
 	}

@@ -55,6 +55,7 @@ Shortcuts from the repository root:
 | `make demo-lru` | `baseline-lru` |
 | `make demo` | starts Postgres, then `plan-upgrade` |
 | `make examples` | starts Postgres, then vets and tests the whole examples module |
+| `make pgreport` | `pgreport` in its own Postgres container, removed afterwards |
 
 ## Using an example in your project
 

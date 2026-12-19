@@ -9,6 +9,7 @@ How refset uses memory and CPU caches, what that means for your data, and the ru
 - Keep values small, or store pointers to large ones.
 - The shard count follows the dataset's size; leave `Options.Shards` at 0 unless you have measured a reason.
 - A reload that changes little needs little extra memory when values can be compared (`==` on values without pointers, slices or maps, or an `Equal`: `ReloadSource.Equal`, or an `Equal` method on your own `Source`). Otherwise the dataset must fit in memory twice, because a reload builds a new copy before swapping.
+- With Postgres as the source, startup and full reloads take about as long as the query that reads the table (0.36 s for 1M typical rows here); one-row changes reach replicas in a few milliseconds at any size. Each replica holds two connections ([details](#feeding-refset-from-postgres)).
 - In a container, set `GOMEMLIMIT` to about 90% of the limit and size the container at 2× the process's steady Go memory or more; at 1.25× the GC runs several times more often ([details](#tuning-the-gc-for-a-large-dataset)).
 
 ## How the CPU caches your data
@@ -86,6 +87,18 @@ Set `Shards` only to fix the count, for example to compare configurations.
 - **During a reload:** with comparable values (or `ReloadSource.Equal`), the current version plus the shards that changed, and briefly the keys of unchanged ones (a reload changing one entry peaked at 1.12× the steady heap at 1M entries). Otherwise two copies, briefly.
 - **Per change:** the touched shards are copied and the old ones become garbage once no reader holds them. At 1M entries (4096 automatic shards), a one-key change produced about 28 KB of garbage.
 - **Snapshots you hold** keep their version's shards alive. Don't keep `Snapshot` values around longer than a request.
+
+## Feeding refset from Postgres
+
+Measured with `make pgreport` against PostgreSQL 17 on the same machine ([numbers](benchmarks.md#with-a-real-postgres)). A remote database adds its network's latency to every round trip and its bandwidth to every full read.
+
+- **Startup and full reloads cost about one full query.** On this machine, 1M rows of five columns loaded in 0.36 s and 10M rows of three columns in 2.7 s, 60–70% of it the query. Budget startup time by timing `SELECT` of the table from where the service runs.
+- **Choose the source by how often the data changes, not how big it is.** With a `ReloadSource`, every change reloads the whole table (0.45–0.6 s at 1M rows); pgsource applies a one-row change in about 3 ms at any size. Data that changes a few times an hour is fine either way; data that changes every few seconds at 1M rows wants per-key changes.
+- **Memory per row depends on its Go type more than its columns.** Strings cost a 16-byte header plus their bytes, a `time.Time` 24 bytes: a five-column row with two short strings and a timestamp took 230 B in memory, a three-integer row 45–56 B. Store small codes instead of repeated strings where you can.
+- **`SnapshotFile` is for availability, not speed.** Opening from the file took about as long as loading from a Postgres on the same machine. It lets a replica start while Postgres is down, and spares Postgres when many replicas restart together.
+- **Each replica holds two connections** (pgsource's `LISTEN` connection and one for polls), so 50 replicas use 100, PostgreSQL's default `max_connections`. Raise the limit or put fewer replicas on one database; share one `Listener` per process across datasets.
+- **Idle replicas are cheap**: about two transactions a second each with the default 1 s poll (pgxpool pings a connection idle for over a second before using it, so each poll is two round trips). 50 idle replicas used 2% of a core. To halve it, set the pool's `ShouldPing` to skip connections idle only briefly, or poll a little more often than every second.
+- **Many replicas starting at once** load in parallel: 50 replicas of a 100k-row table took under a second and 2.7 s of Postgres CPU in all.
 
 ## Maintainer rules
 

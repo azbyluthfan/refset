@@ -21,7 +21,8 @@ Nothing here is a promise of dates. Items move up when users ask for them; open 
 | **v0.3.1**: pointer values compared by content, not address | Released 2026-11-17 ([release](https://github.com/azbyluthfan/refset/releases/tag/v0.3.1)) |
 | **v0.4.0**: `OpenBackground` (starting while the source is down); `GetCtx` removed | Released 2026-11-17 ([release](https://github.com/azbyluthfan/refset/releases/tag/v0.4.0)) |
 | **v0.5.0**: `ReloadSource.LoadKey`, `Equaler` for any source; `Stats` counters ordered after their results | Released 2026-11-28 ([release](https://github.com/azbyluthfan/refset/releases/tag/v0.5.0)) |
-| **Next** | The rest of P3 (real-Postgres measurement, dedicated-machine benchmarks, suspend tests), change notification, ecosystem items on demand |
+| Source costs with a real Postgres (P3a) | Measured ([results](benchmarks.md#with-a-real-postgres), [guidance](performance.md#feeding-refset-from-postgres)) |
+| **Next** | The rest of P3 (dedicated-machine benchmarks, suspend tests), change notification, ecosystem items on demand |
 
 ## Performance track
 
@@ -94,7 +95,7 @@ Questions the docs make claims about without having tested them, or where real d
 | Item | Question | How | Changes |
 |---|---|---|---|
 | **Tight memory limits** (done 2026-11-14) | How does GC CPU grow as `GOMEMLIMIT` approaches the dataset's size, and where should it sit? | perfreport `-sections memlimit`: limits from none to 1.25× the steady Go memory, `GOGC` 100 and off, 1M and 10M entries ([results](benchmarks.md#memory-limits)) | Measured: 2× or more costs nothing; 1.5× is fine for large datasets; 1.25× multiplies collections several times over and makes rebuilding reloads overshoot. Rule in [performance.md](performance.md#tuning-the-gc-for-a-large-dataset) |
-| **The source side, with Postgres** | How long does `pgsource` take to load 1M and 10M rows, and what do N replicas do to the database? Every `Open` and reload number so far is in-process and leaves out the source's read time | Load and reload timings for `pgsource` and a `ReloadSource` over `dbrows`; 1–50 replicas polling and listening on one Postgres, measuring connections, idle-poll query rate and `NOTIFY` fan-out | Startup, reload and replica-count guidance in docs/performance.md and the examples README |
+| **The source side, with Postgres** (done 2026-12-19) | How long does `pgsource` take to load 1M and 10M rows, and what do N replicas do to the database? Every `Open` and reload number so far is in-process and leaves out the source's read time | Load and reload timings for `pgsource` and a `ReloadSource` over `dbrows`; 1–50 replicas polling and listening on one Postgres, measuring connections, idle-poll query rate and `NOTIFY` fan-out | `make pgreport` ([results](benchmarks.md#with-a-real-postgres)). Loads cost about one full query; one-row changes take ~3 ms at any size, full reloads 0.45–0.6 s at 1M rows; each replica holds two connections and makes ~2 idle transactions a second; a `SnapshotFile` opens about as fast as a local Postgres loads, so its value is availability. Guidance in [performance.md](performance.md#feeding-refset-from-postgres) |
 
 #### P3b: machines, CPUs and operating systems
 
