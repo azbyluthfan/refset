@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/version"
 	"hash/crc64"
 	"os"
 	"path/filepath"
@@ -90,7 +91,7 @@ func allocatedBy(fn func()) uint64 {
 // bytes present, exceeds it. The fixed amount covers the decoder's state
 // and buffers, and gob's preallocation for a map's claimed length, which it
 // caps at about 10 MB of map values (internal/saferio): with keys and map
-// overhead, 56 MB for a map[string]int.
+// overhead, 56 MB for a map[string]int. Go before 1.27 has no such cap.
 const (
 	decodeAllocBase   = 64 << 20
 	decodeAllocFactor = 64
@@ -119,7 +120,7 @@ func FuzzSnapshotFileDecode(f *testing.F) {
 	f.Add([]byte("not gob"))
 	f.Add([]byte{0x0c, 0xff, 0x81, 0x03, 0x01, 0x01})
 	f.Add(savedBody(f, "fuzz", map[int]int{}))
-	f.Add(savedBody(f, "fuzz", map[int]int{1: 1, -2: 1 << 40, 3: 0}))
+	f.Add(savedBody(f, "fuzz", map[int]int{1: 1, -2: 1 << 30, 3: 0}))
 	f.Fuzz(func(t *testing.T, body []byte) {
 		path := writeSnapshot(t, body)
 		sf := &SnapshotFile[int, int]{Source: &scripted{}, Path: path}
@@ -218,12 +219,18 @@ func TestSnapshotFileHostileLengths(t *testing.T) {
 		// For a map it preallocates up to its cap (see decodeAllocBase).
 		{"map count", fuzzRecord{Attrs: map[string]int{marker: 1}}, 2, 1, decodeAllocBase},
 	}
+	// Go before 1.27 preallocates a map for the full length claimed, so a
+	// crafted file can exhaust memory; docs/security.md says so.
+	noMapCap := version.IsValid(runtime.Version()) && version.Compare(runtime.Version(), "go1.27") < 0
 	src := &fixedSource[string, fuzzRecord]{name: "records"}
 	// A claim that overflows a size computation, and a plausible one (1 GiB)
 	// that would be allocated if the decoder trusted it.
 	for _, claim := range []uint64{1 << 62, 1 << 30} {
 		for _, tc := range cases {
 			t.Run(fmt.Sprintf("%s %d", tc.name, claim), func(t *testing.T) {
+				if tc.name == "map count" && noMapCap {
+					t.Skipf("%s's gob doesn't cap map preallocation", runtime.Version())
+				}
 				testHostileLength(t, src, marker, tc.value, tc.back, tc.want, claim, tc.limit)
 			})
 		}
