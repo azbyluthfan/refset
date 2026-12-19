@@ -11,6 +11,7 @@ cd bench && go test -run '^$' -bench . -count 3     # Get comparisons, value siz
 go test -run '^$' -bench 'ApplyDeltas|Open|GetParallel' .   # in the repo root
 cd bench && go run ./memreport                      # memory per entry, GC pauses
 make perfreport                                     # latency, GC and memory under load (about 10 minutes)
+make pgreport                                       # loads, changes and replicas against a real Postgres in Docker (about 5 minutes)
 make bench-compare                                  # core benchmarks: latest release vs working tree
 ```
 
@@ -341,6 +342,66 @@ Roadmap P2 asked whether replacing each shard's Go map with a custom table would
 (~: no significant difference.)
 
 **Not adopted.** The exit criteria were "better on its target axis, no more than 5% worse on any other at 10k–100k entries". Variant 1 makes large-dataset reads 16–25% faster but costs a third more memory or worse; variant 2 fixes most of the memory and loses the read gain. The trade-off is structural: a slot stores an 8-byte hash where Go's maps (Swiss tables since Go 1.24) store a 1-byte control code, so a table either leaves slots empty or probes further. Matching Go's maps on both would mean writing another Swiss table to save one hash per read. Go's maps already read within ~10 ns of an unhashed lookup at these sizes.
+
+## With a real Postgres
+
+`make pgreport` (`examples/pgreport`), 2026-12-19, same machine on AC power, Low Power Mode off. PostgreSQL 17.11 (`postgres:17-alpine`, default `shared_buffers` 128 MB, `max_connections` 300) in Docker with 4 CPUs and 2.5 GB, reached over Docker's local network; refset and the replicas run on the host. Every load and reload number so far was in-process; these include the source.
+
+The first run's swap grew once, by 238 MB, in its opening seconds, and its 1M-row load figures were 10–15% slower than a repeat with no swap at all; the load and change tables are from that repeat. Swap stayed flat through the replica and large-dataset sections. Full reloads varied by about ±15% between the two runs.
+
+### Loading
+
+Wide rows (`id bigint, name text, plan text, quota int, updated_at timestamptz`); median of 3. "Query only" reads and scans every row in a REPEATABLE READ transaction and keeps nothing: the source's share. pgsource and the `ReloadSource` (the `dbrows` pattern) scan with the same function. The `SnapshotFile` is saved from the pgsource dataset and opened over it, which includes checking with Postgres that it can catch up.
+
+| Rows | Table on disk | Query only | `Open`, pgsource | `Open`, ReloadSource | SnapshotFile `Save` | `Open` from SnapshotFile | File |
+|---|---|---|---|---|---|---|---|
+| 100k | 9 MB | 23 ms | 34 ms | 38 ms | 47 ms | 41 ms | 6 MB |
+| 1M | 93 MB | 239 ms | 363 ms | 385 ms | 358 ms | 451 ms | 57 MB |
+
+Narrow rows (`id bigint, tier smallint, quota int`), which keep 10M rows within this machine's memory:
+
+| Rows | Table on disk | Query only | `Open`, pgsource | `Open`, ReloadSource | `Open` from SnapshotFile | File | Full reload, ReloadSource | Full reload, pgsource | Go heap per row |
+|---|---|---|---|---|---|---|---|---|---|
+| 1M | 67 MB | 146 ms | 218 ms | 227 ms | 269 ms | 21 MB | 246 ms | 246 ms | 56 B |
+| 10M | 668 MB | 1.65 s | 2.67 s | 2.70 s | 2.92 s | 216 MB | 2.98 s | 2.91 s | 45 B |
+
+- **The query is most of a load:** 60–70% of `Open`. What refset adds, building the dataset, is about 0.1 µs a row.
+- **pgsource and a `ReloadSource` load equally fast**: they run the same query and scan.
+- **A `SnapshotFile` isn't faster than this Postgres**, which sits on the same machine with no network between. It is about as fast: 10–25% slower here, because decoding the file costs about as much as reading the rows from a Postgres this close. What it buys is starting when Postgres is unreachable and sparing Postgres when many replicas restart at once; over a real network, the file also avoids transferring the table.
+- **Wide rows cost 230 B each in memory here**, mostly Go's string headers, the 24-byte `time.Time` and map overhead, so 10M of them would need about 2.3 GB, and a reload that can't compare values twice that.
+
+### Changes and reloads
+
+Time from the writer's commit to the replica serving the change; 20 one-row changes, 5 full reloads, one at a time.
+
+| Rows | Change, path | p50 | max |
+|---|---|---|---|
+| 100k | one row, pgsource, `NOTIFY` | 3.0 ms | 3.8 ms |
+| 100k | one row, pgsource, read-your-writes `GetAtLeast` | 3.3 ms | 25.6 ms |
+| 100k | one row, `ReloadSource` (a full reload) | 36 ms | 71 ms |
+| 100k | reload marker, pgsource (a full reload) | 56 ms | 57 ms |
+| 1M | one row, pgsource, `NOTIFY` | 3.0 ms | 4.0 ms |
+| 1M | one row, pgsource, read-your-writes `GetAtLeast` | 3.5 ms | 8.0 ms |
+| 1M | one row, `ReloadSource` (a full reload) | 447 ms | 525 ms |
+| 1M | reload marker, pgsource (a full reload) | 612 ms | 694 ms |
+
+- **A one-row change takes about 3 ms whatever the table's size.** In-process the same path takes 34 µs; the difference is pgsource's round trips to Postgres (the version, a REPEATABLE READ transaction, the changelog, the changed rows).
+- **A full reload costs about what a load does**: 36–56 ms at 100k rows, about 0.45–0.6 s at 1M, about 3 s at 10M narrow rows. At 1M rows, per-key changes reach replicas about 150 times sooner than reloading on every change.
+
+### Replicas on one database
+
+N replicas of a 100k-row dataset (wide rows), each with its own pool and `LISTEN` connection through pgsource, default options (1 s poll interval), all in one process on the host. Started at the same moment; then 30 s with no writes; then 20 changes, one at a time, each until every replica serves it.
+
+| Replicas | Connections | Startup, all loaded | Postgres CPU for the startup | Idle transactions/s | Idle Postgres CPU | Fan-out p50 | Fan-out max |
+|---|---|---|---|---|---|---|---|
+| 1 | 2 | 47 ms | 0.05 s | 2.1 | 1% of a core | 3.6 ms | 4.6 ms |
+| 10 | 20 | 190 ms | 0.37 s | 19.5 | 1% of a core | 7.9 ms | 13 ms |
+| 50 | 100 | 982 ms | 2.66 s | 99.1 | 2% of a core | 18.5 ms | 67 ms |
+
+- **Each replica holds two connections**: one dedicated to `LISTEN` and one for its polls. 50 replicas use 100, which is PostgreSQL's default `max_connections`.
+- **Idle replicas cost about two transactions a second each** with pgxpool's defaults. A replica polls once a second; pgxpool also pings a connection idle for more than a second before handing it out, and a 1 s poll lands just past that, so each poll is two round trips. Setting the pool's `ShouldPing` to ping only connections idle over 10 s, as the Postgres examples now do, halves it: 1.0 per replica, 50 a second for 50 replicas. In four alternating runs at 50 replicas it changed nothing else (startup 1.20–1.28 s with it, 1.23–1.48 s without). Either way the cost is small: 50 idle replicas used 2–3% of a core.
+- **A startup storm scales linearly**: 50 replicas loading 100k rows each at once took under a second and 2.7 s of Postgres CPU.
+- **Fan-out grows with the replica count**, from 3.6 to 18.5 ms at the median. Every replica here shares this process and this machine's 8 cores with each other and Postgres, so separate machines would see less.
 
 ## Soak test
 

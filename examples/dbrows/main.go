@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -91,7 +92,16 @@ func run() error {
 	if url == "" {
 		url = "postgres://refset:refset@localhost:55432/refset?sslmode=disable" //nolint:gosec // the local Docker database from examples/docker-compose.yml
 	}
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return err
+	}
+	// refset polls the database every second. pgxpool's default pings any
+	// connection idle for over a second before handing it out, which makes
+	// every poll two round trips. Ping only connections idle much longer: a
+	// dead connection fails the poll, the pool drops it, and refset retries.
+	cfg.ShouldPing = func(_ context.Context, p pgxpool.ShouldPingParams) bool { return p.IdleDuration > 10*time.Second }
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return err
 	}
