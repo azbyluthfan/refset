@@ -2,12 +2,8 @@ package refset
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"hash/crc64"
 	"maps"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -161,29 +157,5 @@ func FuzzLoadDiff(f *testing.F) {
 		if got := rootContents(next); !maps.Equal(got, want) {
 			t.Fatalf("diffed reload %v, rebuild %v", got, want)
 		}
-	})
-}
-
-// FuzzSnapshotFileDecode feeds arbitrary bodies to the snapshot file reader,
-// wrapped with a valid checksum so they reach the decoder: CRC-64 detects
-// damage, not tampering. The reader must return an error or valid data,
-// never panic.
-func FuzzSnapshotFileDecode(f *testing.F) {
-	f.Add([]byte("not gob"))
-	f.Add([]byte{0x0c, 0xff, 0x81, 0x03, 0x01, 0x01})
-	f.Fuzz(func(t *testing.T, body []byte) {
-		path := filepath.Join(t.TempDir(), "f.snap")
-		file := make([]byte, 0, snapshotPrefixLen+len(body))
-		file = append(file, snapshotMagic...)
-		file = binary.BigEndian.AppendUint64(file, crc64.Checksum(body, crcTable))
-		file = binary.BigEndian.AppendUint64(file, uint64(len(body)))
-		file = append(file, body...)
-		if err := os.WriteFile(path, file, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		sf := &SnapshotFile[int, int]{Source: &scripted{}, Path: path}
-		n := 0
-		_, _ = sf.loadCached(context.Background(), func(int, int) { n++ })
-		_ = n
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -315,10 +316,17 @@ func FuzzParse(f *testing.F) {
 	f.Fuzz(func(t *testing.T, s string) {
 		for _, p := range []*refsethttp.Handler{nil, h} {
 			var got map[string]uint64
-			if p == nil {
-				got, _ = refsethttp.ParseVersions(s)
-			} else {
-				got, _ = p.Parse(s)
+			allocated := allocatedBy(func() {
+				if p == nil {
+					got, _ = refsethttp.ParseVersions(s)
+				} else {
+					got, _ = p.Parse(s)
+				}
+			})
+			// Headers are capped at 4 KB, so parsing one stays small
+			// whatever it contains.
+			if limit := uint64(64<<10 + 16*len(s)); allocated > limit {
+				t.Fatalf("parsing %d bytes allocated %d, over %d", len(s), allocated, limit)
 			}
 			if len(got) > 32 {
 				t.Fatalf("%d entries", len(got))
@@ -345,4 +353,13 @@ func TestContextIsolation(t *testing.T) {
 	if got := captured(h, r2, "plans"); len(got) != 0 {
 		t.Fatalf("second request saw %v", got)
 	}
+}
+
+// allocatedBy returns the bytes fn allocated on the heap.
+func allocatedBy(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
 }
