@@ -57,7 +57,7 @@ Values returned by reads are shared with every reader. Code that changes a slice
 
 ### Snapshot files
 
-`SnapshotFile` writes atomically, with mode 0600. On load it checks a CRC-64 checksum (against damage, not tampering), the dataset name, a fingerprint of the key and value types and an optional `MaxAge`, and bounds the body length by the file's size; any mismatch falls back to the source. The decoder is fuzzed with bodies that pass the checksum. The file is not authenticated: protect its directory.
+`SnapshotFile` writes atomically, with mode 0600. On load it checks a CRC-64 checksum (against damage, not tampering), the dataset name, a fingerprint of the key and value types and an optional `MaxAge`, and bounds the body length by the file's size; any mismatch falls back to the source. The decoder is fuzzed with bodies that pass the checksum, starting from real saved files so mutations reach the entries; a length field that claims more than the file holds fails the load without allocating for the claim (gob checks string and slice lengths against the bytes present, and caps what it preallocates for a map). The file is not authenticated: protect its directory. Files are read with `encoding/gob`, which Go documents as not hardened against adversarial input: before Go 1.27 it preallocates a map for whatever length the file claims, so a crafted file with map values can exhaust memory, and Go 1.27 caps that only for map values of non-zero size.
 
 ### SQL in the Postgres example
 
@@ -65,11 +65,13 @@ Values returned by reads are shared with every reader. Code that changes a slice
 
 ## Memory safety
 
-The library uses no `unsafe`, cgo, assembly or `linkname`. Go bounds-checks every slice and string access, so an out-of-range access panics instead of reading or writing other memory. The remaining way to corrupt memory in Go is a data race: refset's shared state uses atomics and mutexes, published versions are immutable, and readers never write shared memory. CI runs every test with the race detector, including a 64-reader test and a one-hour soak test.
+The library uses no `unsafe`, cgo, assembly or `linkname`. Go bounds-checks every slice and string access, so an out-of-range access panics instead of reading or writing other memory. The remaining way to corrupt memory in Go is a data race: refset's shared state uses atomics and mutexes, published versions are immutable, and readers never write shared memory. CI runs every test with the race detector, including a 64-reader test and a 45-minute weekly soak, and fuzzes the dataset's refresh loop with it on.
+
+Memory can also be exhausted rather than corrupted: a small input that makes the code allocate far more than its size. The fuzz targets for the two inputs that can come from outside, version headers and snapshot files, fail if parsing allocates more than a fixed amount plus a multiple of the input's size, and a test feeds snapshot files whose string, slice and map lengths claim up to 2^62 elements.
 
 ## How this is checked
 
-- `go test -race` on every push; fuzz targets for the header parser, change application, refreshes with arbitrary source answers, diffed reloads and snapshot file decoding, run weekly.
+- `go test -race` on every push; fuzz targets for the header parser, change application, refreshes with arbitrary source answers, diffed reloads and snapshot file decoding (two value types), run weekly for 10 minutes each, continuing from the corpus earlier weeks built; the refresh target, which runs a dataset's background goroutines, with the race detector.
 - gosec (through golangci-lint) on all shipped code, with each suppressed finding annotated with its reason; CodeQL's security-extended queries on every push, pull request and weekly.
 - govulncheck on all modules on every push and weekly; actions pinned by commit SHA and updated by Dependabot; the library has no dependencies.
 - Mutation checks during development: each safety check above was broken on purpose to confirm a test fails.

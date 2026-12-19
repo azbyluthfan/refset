@@ -2,9 +2,11 @@ package refsethttp_test
 
 import (
 	"context"
+	"flag"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -312,13 +314,31 @@ func FuzzParse(f *testing.F) {
 		f.Add(s)
 	}
 	h, _ := refsethttp.New(refsethttp.Config{SigningKey: key1})
+	// Measuring allocation takes about 40 µs, far longer than a parse. While
+	// fuzzing, measure one input in 64, so the fuzzer still tries many
+	// inputs; input that allocates too much does so on the code path it
+	// takes, which many inputs share. Plain test runs, which replay the
+	// seeds, the corpus and past failures, measure every input.
+	fuzzing := flag.Lookup("test.fuzz").Value.String() != ""
+	runs := 0
 	f.Fuzz(func(t *testing.T, s string) {
+		runs++
+		measure := !fuzzing || runs%64 == 0
 		for _, p := range []*refsethttp.Handler{nil, h} {
 			var got map[string]uint64
-			if p == nil {
-				got, _ = refsethttp.ParseVersions(s)
-			} else {
-				got, _ = p.Parse(s)
+			parse := func() {
+				if p == nil {
+					got, _ = refsethttp.ParseVersions(s)
+				} else {
+					got, _ = p.Parse(s)
+				}
+			}
+			if !measure {
+				parse()
+			} else if allocated, limit := allocatedBy(parse), uint64(64<<10+16*len(s)); allocated > limit {
+				// Headers are capped at 4 KB, so parsing one stays small
+				// whatever it contains.
+				t.Fatalf("parsing %d bytes allocated %d, over %d", len(s), allocated, limit)
 			}
 			if len(got) > 32 {
 				t.Fatalf("%d entries", len(got))
@@ -345,4 +365,13 @@ func TestContextIsolation(t *testing.T) {
 	if got := captured(h, r2, "plans"); len(got) != 0 {
 		t.Fatalf("second request saw %v", got)
 	}
+}
+
+// allocatedBy returns the bytes fn allocated on the heap.
+func allocatedBy(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
 }

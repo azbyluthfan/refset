@@ -34,7 +34,7 @@ make race        # tests with the race detector
 make lint        # golangci-lint (install from https://golangci-lint.run)
 make check-deps  # fails if the library module gained a dependency
 make ci          # everything CI runs for the library
-make fuzz        # every fuzz target, 30s each (FUZZTIME=5m for longer)
+make fuzz        # every fuzz target, 30s each (FUZZTIME=5m for longer); race detector on for concurrent ones
 make soak        # replicas under random faults, 10 minutes (SOAK_DURATION=1h, SOAK_SEED=n)
 make vulncheck   # govulncheck on the library, examples and bench modules
 make perfreport  # latency, GC and memory under load, as Markdown (about 10 minutes)
@@ -49,7 +49,7 @@ make bench-compare  # core benchmarks: latest release vs your working tree
 |---|---|---|
 | `ci.yml` | every push to `main` and every pull request | lint (with gosec), zero-dependency check, tests with the race detector on Go 1.26 and 1.27 and on Linux ARM64, Windows and macOS, tests as 32-bit x86 and with 1–2 CPUs, workflow and script checks, DCO |
 | `examples.yml` | every push to `main` and every pull request | the examples module against Postgres 15 and 17, and every demo |
-| `weekly.yml` | Sundays, or by hand from the Actions tab | 45-minute soak, 5 minutes per fuzz target, govulncheck on all modules, newest Go and Postgres, s390x and 32-bit ARM under QEMU, WebAssembly under wasmtime, perfreport on x86-64 and ARM64 for trends; a failure opens an issue |
+| `weekly.yml` | Sundays, or by hand from the Actions tab | 45-minute soak, 10 minutes per fuzz target (the concurrent one with the race detector), govulncheck on all modules, newest Go and Postgres, s390x and 32-bit ARM under QEMU, WebAssembly under wasmtime, perfreport on x86-64 and ARM64 for trends; a failure opens an issue |
 | `codeql.yml` | pushes to `main`, pull requests, weekly | CodeQL security-extended queries on all modules |
 | `release.yml` | a `vX.Y.Z` tag | the steps in [docs/releasing.md](docs/releasing.md) |
 

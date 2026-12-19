@@ -68,12 +68,16 @@ vulncheck:
 
 FUZZTIME ?= 30s
 
+# Fuzz targets that run concurrent code, fuzzed with the race detector (as in weekly.yml).
+RACE_FUZZ := FuzzDatasetRefresh
+
 ## fuzz: run every fuzz target in the library module for FUZZTIME each
 fuzz:
 	@set -e; for pkg in $$($(GO) list $(PKGS)); do \
 		for target in $$($(GO) test -list '^Fuzz' $$pkg | grep '^Fuzz' || true); do \
 			echo "== $$pkg $$target ($(FUZZTIME))"; \
-			$(GO) test -run '^$$' -fuzz "^$$target$$" -fuzztime $(FUZZTIME) $$pkg; \
+			race=; case " $(RACE_FUZZ) " in *" $$target "*) race=-race;; esac; \
+			$(GO) test $$race -run '^$$' -fuzz "^$$target$$" -fuzztime $(FUZZTIME) $$pkg; \
 		done; \
 	done
 
